@@ -1,0 +1,238 @@
+"""
+FreqDANN / SDANet（方案 2：原图 + 动态低频幅值混合 + 语义一致性 + 域对抗）
+
+核心架构（完整模式 use_frequency_decomp=True）：
+  训练阶段：
+    原图 x ──────────────────────────► 共享语义编码器 (Swin-T) ──► feat_orig ──► ClassHead ──► cls_logits
+                                                ▲                     ├──► GRL → DomainDisc ──► domain_logits (L_adv)
+    x ──► AmplitudeMixup(跨中心低频) ──► x_aug ──┘──► feat_aug ──► ClassHead ──► cls_logits_aug (L_cls)
+                                                         │
+                                    ConsistencyLoss(feat_orig ↔ feat_aug, logits ↔ logits_aug)
+  推理阶段：
+    仅单次前向原图 x ──► 共享语义编码器 ──► ClassHead ──► cls_logits
+    （相比原双骨干拼接：参数量减半、推理提速 ~2x、消除 ResNet BN 跨中心漂移）
+
+消融公平性：
+  full vs no_freq 拥有完全相同的骨干参数量与推理结构，严格隔离“跨中心低频幅值混合 + 一致性”的净增益。
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import torch
+import torch.nn as nn
+
+from .discriminator import DomainDiscriminator
+from .encoders import AmplitudeEncoder, PhaseEncoder
+from .frequency import AmplitudeMixup
+from .grl import GradientReversalLayer
+from .spectral_intervention import ConditionalSpectralIntervention
+
+
+class ClassificationHead(nn.Module):
+    """单流语义分类头（含 LayerNorm 稳定跨中心特征尺度）。"""
+
+    def __init__(self, feature_dim: int, num_classes: int, single_stream: bool = True):
+        super().__init__()
+        in_dim = feature_dim if single_stream else feature_dim * 2
+        self.net = nn.Sequential(
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, feature_dim),
+            nn.LayerNorm(feature_dim),
+            nn.GELU(),
+            nn.Dropout(0.3),
+            nn.Linear(feature_dim, num_classes),
+        )
+        self.single_stream = single_stream
+
+    def forward(
+        self,
+        feat_a: torch.Tensor,
+        feat_b: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if self.single_stream or feat_b is None:
+            combined = feat_a
+        else:
+            combined = torch.cat([feat_a, feat_b], dim=1)
+        return self.net(combined)
+
+
+class FreqDANN(nn.Module):
+    """
+    SDANet / FreqDANN（方案 2）。
+
+    Args:
+        phase_encoder_name  : Swin-Transformer 模型名（timm），默认主语义编码器
+        amp_encoder_name    : ResNet 模型名（timm），仅 stream_mode='amp_only' 时启用
+        feature_dim         : 特征投影维度 D
+        disc_hidden_dim     : 域判别器隐层维度
+        num_classes         : 分类类别数
+        num_domains         : 源域中心数量
+        pretrained          : 是否加载预训练权重
+        use_frequency_decomp: 是否启用训练期跨中心低频幅值混合（AmplitudeMixup）
+        stream_mode         : 'dual'（默认，Swin-T + 域对抗）| 'phase_only'（Swin-T 无域对抗）| 'amp_only'（ResNet-50 + 域对抗）
+        freq_beta           : 低频混合窗口比例（默认 0.25）
+        freq_alpha          : 幅值混合强度上限（默认 0.8）
+    """
+
+    def __init__(
+        self,
+        phase_encoder_name: str = "swin_tiny_patch4_window7_224",
+        amp_encoder_name: str = "resnet50",
+        feature_dim: int = 512,
+        disc_hidden_dim: int = 256,
+        num_classes: int = 2,
+        num_domains: int = 2,
+        pretrained: bool = True,
+        use_frequency_decomp: bool = True,
+        stream_mode: str = "dual",
+        freq_beta: float = 0.25,
+        freq_alpha: float = 0.8,
+        intervention: str = "legacy",
+        dcs_kwargs: Optional[dict] = None,
+    ):
+        super().__init__()
+
+        assert stream_mode in ("dual", "phase_only", "amp_only"), (
+            f"stream_mode 必须是 'dual', 'phase_only' 或 'amp_only'，得到: {stream_mode}"
+        )
+        assert intervention in ("legacy", "dcs", "none"), (
+            f"intervention 必须是 'legacy' / 'dcs' / 'none'，得到: {intervention}"
+        )
+
+        self.use_frequency_decomp = use_frequency_decomp
+        self.stream_mode = stream_mode
+        self.intervention = intervention
+
+        # 训练期频谱干预：
+        #   legacy -> 原 AmplitudeMixup（固定低频先验 + 可学习门控，无类别控制）
+        #   dcs    -> 诊断保持型条件频谱干预（改进方案第四节）
+        #   none   -> 不实例化任何频域模块，用于"无频域干预"的析因基线
+        # 三者互斥，只实例化被启用的那个，避免优化器中出现无梯度的闲置参数。
+        if intervention == "dcs":
+            self.amp_mixup = None
+            self.dcs = ConditionalSpectralIntervention(**(dcs_kwargs or {}))
+        elif intervention == "legacy":
+            self.amp_mixup = AmplitudeMixup(beta=freq_beta, alpha=freq_alpha)
+            self.dcs = None
+        else:
+            self.amp_mixup = None
+            self.dcs = None
+
+        # 共享语义编码器：dual / phase_only 使用 Swin-T；amp_only 使用 ResNet-50 对照
+        if stream_mode == "amp_only":
+            self.phase_encoder = None
+            self.amp_encoder = AmplitudeEncoder(amp_encoder_name, pretrained, feature_dim)
+        else:
+            self.phase_encoder = PhaseEncoder(phase_encoder_name, pretrained, feature_dim)
+            self.amp_encoder = None
+
+        # 域对抗分支：直接作用于语义特征，迫使分类表征本身与中心无关
+        if stream_mode != "phase_only":
+            self.grl = GradientReversalLayer(alpha=1.0)
+            self.domain_disc = DomainDiscriminator(
+                feature_dim, disc_hidden_dim, num_domains=num_domains,
+            )
+        else:
+            self.grl = None
+            self.domain_disc = None
+
+        # 单流语义分类头（不拼接域风格特征）
+        self.cls_head = ClassificationHead(feature_dim, num_classes, single_stream=True)
+
+    def _get_encoder(self) -> nn.Module:
+        return self.amp_encoder if self.stream_mode == "amp_only" else self.phase_encoder
+
+    def encode(
+        self,
+        x: torch.Tensor,
+        domain_labels: Optional[torch.Tensor] = None,
+        class_labels: Optional[torch.Tensor] = None,
+    ):
+        """
+        提取原图语义特征；训练期且启用频域干预时，同步提取干预图特征。
+
+        Args:
+            x             : [B, C, H, W]
+            domain_labels : [B]，医院标签（跨中心配对）
+            class_labels  : [B]，疾病标签（DCSI 的同类别配对必需）
+
+        Returns:
+            feat_aug  : [B, D] 或 None（推理期或 use_frequency_decomp=False）
+            feat_orig : [B, D]
+            aux       : dict 或 None，DCSI 的干预统计（rho / energy / same_class 等）
+        """
+        encoder = self._get_encoder()
+        feat_orig = encoder(x)
+
+        feat_aug = None
+        aux = None
+        if self.use_frequency_decomp and self.training:
+            if self.dcs is not None:
+                x_aug, aux = self.dcs(
+                    x, class_labels=class_labels, domain_labels=domain_labels
+                )
+            elif self.amp_mixup is not None:
+                x_aug = self.amp_mixup(x, domain_labels=domain_labels)
+            else:
+                x_aug = None
+            if x_aug is not None:
+                feat_aug = encoder(x_aug)
+
+        return feat_aug, feat_orig, aux
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        domain_labels: Optional[torch.Tensor] = None,
+        class_labels: Optional[torch.Tensor] = None,
+        return_aux: bool = False,
+    ):
+        """
+        前向传播。
+
+        Args:
+            return_aux : False（默认）时返回与旧版完全一致的 5 元组；
+                         True 时追加第 6 项 aux（DCSI 干预统计），供 engine.py 使用。
+
+        Returns:
+            cls_logits     : [B, num_classes]  原图分类 logits
+            domain_logits  : [B, num_domains] 或 None（phase_only 模式）
+            feat_aug       : [B, D] 或 None    干预图语义特征
+            feat_orig      : [B, D]            原图语义特征
+            cls_logits_aug : [B, num_classes] 或 None  干预图分类 logits
+            aux            : dict 或 None（仅 return_aux=True）
+        """
+        feat_aug, feat_orig, aux = self.encode(
+            x, domain_labels=domain_labels, class_labels=class_labels
+        )
+
+        cls_logits = self.cls_head(feat_orig)
+        cls_logits_aug = self.cls_head(feat_aug) if feat_aug is not None else None
+
+        domain_logits = None
+        if self.grl is not None and self.domain_disc is not None:
+            feat_reversed = self.grl(feat_orig)
+            domain_logits = self.domain_disc(feat_reversed)
+
+        outputs = (cls_logits, domain_logits, feat_aug, feat_orig, cls_logits_aug)
+        if return_aux:
+            return outputs + (aux,)
+        return outputs
+
+    def gate_and_prior(self):
+        """返回 (当前门控 g, 先验 g0)，供 L_role 使用；legacy 模式返回 (None, None)。"""
+        if self.dcs is None:
+            return None, None
+        return self.dcs.gate.gate(), self.dcs.gate.g0
+
+    def predict(self, x: torch.Tensor) -> torch.Tensor:
+        """推理接口：仅单次前向原图，返回分类 logits。"""
+        feat_orig = self._get_encoder()(x)
+        return self.cls_head(feat_orig)
+
+    def set_grl_alpha(self, alpha: float):
+        """由训练循环动态更新 GRL 的反转系数。"""
+        if self.grl is not None:
+            self.grl.set_alpha(alpha)
